@@ -1,0 +1,19 @@
+.venv/
+.local/
+data/
+*.env
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+dist/
+build/
+*.egg-info/
+
+# Private state if a custom directory is used
+state-*.json
+state-*.lock

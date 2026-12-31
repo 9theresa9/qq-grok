@@ -1,0 +1,17 @@
+[Unit]
+Description=QQ Grok webhook bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+NoNewPrivileges=yes
+Restart=always
+RestartSec=10
+Environment=QQ_GROK_ENV=%h/.config/qq-grok/qq.env
+WorkingDirectory=%h/projects/qq-grok
+ExecStart=%h/projects/qq-grok/.venv/bin/python -B -u run.py
+
+[Install]
+WantedBy=default.target

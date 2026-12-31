@@ -1,0 +1,27 @@
+[project]
+name = "qq-grok"
+version = "0.1.0"
+description = "A NoneBot2 QQ official bot bridge for Grok webhooks"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "nonebot2[fastapi,httpx,websockets]>=2.5,<3",
+    "nonebot-adapter-qq>=1.7.4,<2",
+    "pydantic>=2.10,<3",
+    "python-dotenv>=1,<2",
+    "uvicorn>=0.30,<1",
+    "websockets>=15,<18",
+]
+
+[project.scripts]
+reply-qq = "qq_grok.reply_qq:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["qq_grok"]

@@ -1,0 +1,263 @@
+import asyncio
+import hashlib
+import json
+import re
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from support import directory, group, private, settings
+
+from qq_grok.backend import Payload
+from qq_grok.bridge import Bridge
+from qq_grok.groups import MAX_CONTEXT, MAX_PENDING
+
+
+class BridgeTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.path = directory(self)
+        self.bridge = Bridge(settings(self.path))
+        self.bot = SimpleNamespace(
+            bot_info=SimpleNamespace(id="test-app"),
+            post_c2c_messages=AsyncMock(),
+            post_group_messages=AsyncMock(),
+        )
+        self.forward = self.enterContext(patch("qq_grok.webhook.WebhookBackend.forward"))
+        self.count = 0
+
+    async def send(self, event):
+        await self.bridge.handle(self.bot, event)
+
+    async def command(self, text):
+        self.count += 1
+        await self.send(private(text, str(self.count)))
+        return self.bot.post_c2c_messages.await_args.kwargs["content"]
+
+    async def apply(self, user="member", gid="room", at=False):
+        self.count += 1
+        await self.send(group("/申请", str(self.count), user, gid, at=at))
+        call = self.bot.post_group_messages.await_args.kwargs
+        self.assertEqual(call["group_openid"], gid)
+        code = re.search(r"申请编号 ([0-9a-f]{8})，", call["content"])[1]
+        self.assertIn(f"/授权 {code}", call["content"])
+        return code
+
+    async def approve(self, user="member", personal=False):
+        code = await self.apply(user)
+        self.assertIn("已授权", await self.command("/授权 " + code))
+        if personal:
+            self.assertIn("已关联", await self.command("/群本人 " + code))
+        return code
+
+    async def test_custom_backend_receives_payload_without_http(self):
+        received = []
+
+        class RecordingBackend:
+            async def forward(self, payload: Payload) -> None:
+                received.append(payload)
+
+        bridge = Bridge(settings(self.path), backend=RecordingBackend())
+        with patch("qq_grok.webhook.httpx.AsyncClient") as client:
+            await bridge.handle(self.bot, private("你好", "custom"))
+
+        client.assert_not_called()
+        self.forward.assert_not_awaited()
+        self.bot.post_c2c_messages.assert_not_awaited()
+        (payload,) = received
+        self.assertEqual(payload["text"], "你好")
+        self.assertEqual(payload["msg_id"], "custom")
+        self.assertEqual(payload["sender_role"], "owner")
+        self.assertTrue(payload["actionable"])
+
+    async def test_private_allowlist_and_redelivery(self):
+        await self.send(private("hello", user="stranger"))
+        await self.send(private("/群权限", user="stranger"))
+        self.bot.post_c2c_messages.assert_not_awaited()
+        self.assertIn("/状态", await self.command("/帮助"))
+        self.assertIn("已连接", await self.command("/状态"))
+        await self.send(private("hello"))
+        await self.send(private("hello"))
+        self.forward.assert_awaited_once()
+        payload = self.forward.await_args.args[0]
+        self.assertEqual(
+            payload,
+            {
+                "event_id": payload["event_id"],
+                "timestamp": payload["timestamp"],
+                "user_openid": "private-owner",
+                "group_openid": None,
+                "chat_type": "c2c",
+                "msg_id": "m",
+                "text": "hello",
+                "bot_name": "Theresa",
+                "message_kind": "c2c",
+                "member_label": "主人",
+                "group_context": [],
+                "sender_role": "owner",
+                "actionable": True,
+                "permission_notes": payload["permission_notes"],
+            },
+        )
+        route, seq = self.bridge.store.reserve(payload["event_id"], 1)
+        self.assertEqual((route.target, route.msg_id, seq), ("private-owner", "m", 1))
+
+    async def test_pair_only_in_c2c_and_never_forward_ticket(self):
+        self.bridge = Bridge(settings(self.path, GROK_OWNER_OPENIDS="PAIR"))
+        ticket = self.bridge.store.issue_ticket()
+        await self.send(group("/配对 " + ticket))
+        await self.send(private("/配对 wrong"))
+        await self.send(private("hello", "before"))
+        self.bot.post_c2c_messages.assert_not_awaited()
+        self.assertIn("配对成功", await self.command("/配对 " + ticket))
+        await self.send(private("/配对 " + ticket, "replay", "stranger"))
+        await self.send(private("/配对 " + ticket, "replay"))
+        self.forward.assert_not_awaited()
+        self.bot.post_c2c_messages.assert_awaited_once()
+        await self.approve(personal=True)
+        await self.send(group("hello", "after"))
+        self.assertNotIn(ticket, self.bridge.store.path.read_text())
+        self.forward.assert_awaited_once()
+
+    async def test_alternate_group_requires_full_revocation(self):
+        a = await self.approve("a", personal=True)
+        b = await self.approve("b")
+        other = await self.apply("c", "other", at=True)
+        self.assertIn("另一个群", await self.command("/授权 " + other))
+        self.assertIn("先撤销", await self.command("/群本人 " + b))
+        await self.command("/撤销 " + a)
+        self.assertIn("已关联", await self.command("/群本人 " + b))
+        self.assertIn("另一个群", await self.command("/授权 " + other))
+        await self.command("/撤销 " + b)
+        self.assertIn("已授权", await self.command("/授权 " + other))
+        self.assertIn("已关联", await self.command("/群本人 " + other))
+        await self.send(group("old", "old", "a"))
+        await self.send(group("new", "new", "c", "other"))
+        self.forward.assert_awaited_once()
+        self.assertEqual(
+            [m["text"] for m in self.forward.await_args.args[0]["group_context"]], ["new"]
+        )
+
+    async def test_context_all_roles_isolation_and_aliases(self):
+        await self.send(group("pre-bind", "p", "a"))
+        await self.send(group("foreign", "p", "a", "other"))
+        code = await self.approve("a", personal=True)
+        await self.approve("b")
+        self.assertIn("限", await self.command(f"/群备注 {code} " + "a" * 17))
+        self.assertIn("小鱼", await self.command(f"/群备注 {code} 小鱼"))
+        self.assertIn("小鱼", await self.command("/群权限"))
+        await self.send(group("/任务列表", "x", "outsider", at=True))
+        await self.send(group("just chatting", "y", "b"))
+        await self.send(group("模型问答", "z", "b", at=True))
+        await self.send(group("/授权 " + code, "forbidden", "a"))
+        await self.send(group("/群权限", "forbidden2", "a", at=True))
+        await self.send(group("foreign", "g", "a", "other"))
+        self.forward.assert_not_awaited()
+        self.bridge = Bridge(settings(self.path))
+        await self.send(group("现在呢", "ask", "a"))
+        payload = self.forward.await_args.args[0]
+        digest = hashlib.sha256(json.dumps(["test-app", "room", "a"]).encode()).hexdigest()
+        self.assertEqual(payload["member_label"], f"成员-{digest[:8]}（小鱼）")
+        self.assertEqual(payload["message_kind"], "full")
+        self.assertEqual(payload["sender_role"], "owner")
+        self.assertEqual(payload["group_openid"], "room")
+        self.assertTrue(payload["actionable"])
+        self.assertIn("collaboration", payload["permission_notes"])
+        self.assertEqual(
+            [(m["text"], m["sender_role"]) for m in payload["group_context"]],
+            [
+                ("pre-bind", "unauthorized"),
+                ("/任务列表", "unauthorized"),
+                ("just chatting", "authorized"),
+                ("模型问答", "authorized"),
+                ("现在呢", "owner"),
+            ],
+        )
+        await self.send(group("/任务列表", "tasks", "b", at=True))
+        payload = self.forward.await_args.args[0]
+        self.assertEqual((payload["message_kind"], payload["sender_role"]), ("at", "authorized"))
+        self.assertNotIn("小鱼", await self.command(f"/群备注 {code} 清除"))
+        await self.command("/撤销 " + code)
+        await self.send(group("again", "after", "a"))
+        self.assertEqual(self.forward.await_count, 2)
+
+    async def test_controls_only_from_private_owner(self):
+        code = await self.apply()
+        await self.send(private("/授权 " + code, user="outsider"))
+        await self.send(group("/授权 " + code, "try", at=True))
+        await self.send(group("/任务列表", "cmd", at=True))
+        self.bot.post_c2c_messages.assert_not_awaited()
+        self.bot.post_group_messages.assert_awaited_once()
+        self.forward.assert_not_awaited()
+        self.assertIn("已授权", await self.command("/授权 " + code.upper()))
+        await self.send(group("/任务列表", "ok"))
+        self.forward.assert_awaited_once()
+        self.assertIn("已过期", await self.command("/授权 " + code))
+
+    async def test_duplicate_full_at_and_context_only(self):
+        await asyncio.gather(self.send(group("/申请")), self.send(group("/申请", at=True)))
+        self.bot.post_group_messages.assert_awaited_once()
+        await self.approve(personal=True)
+        for at in (False, True):
+            await self.send(group("context", "c", "unlisted", at=at))
+        await asyncio.gather(self.send(group("ask", "q", at=True)), self.send(group("ask", "q")))
+        self.bridge = Bridge(settings(self.path))
+        await self.send(group("ask", "q"))
+        self.forward.assert_awaited_once()
+        payload = self.forward.await_args.args[0]
+        self.assertEqual([m["text"] for m in payload["group_context"]], ["context", "ask"])
+        route, seq = self.bridge.store.reserve(payload["event_id"], 1)
+        self.assertEqual((route.target, route.msg_id, seq), ("room", "q", 1))
+
+    async def test_expiry_cap_and_reuse(self):
+        with patch("qq_grok.store.time.time", return_value=1000) as clock:
+            code = await self.apply()
+            clock.return_value += 599
+            self.assertEqual(await self.apply(), code)
+            clock.return_value += 1
+            self.assertIn("过期", await self.command("/授权 " + code))
+            for i in range(MAX_PENDING):
+                await self.apply(str(i))
+            await self.send(group("/申请", "overflow", "overflow"))
+            self.assertIn("已满", self.bot.post_group_messages.await_args.kwargs["content"])
+
+    async def test_context_limits(self):
+        await self.approve(personal=True)
+        for i in range(MAX_CONTEXT + 1):
+            await self.send(group("x" * 600, f"ctx{i}", "other"))
+        await self.send(group("now", "current"))
+        context = self.forward.await_args.args[0]["group_context"]
+        self.assertEqual(len(context), MAX_CONTEXT)
+        self.assertEqual(len(context[0]["text"]), 500)
+        with patch("qq_grok.store.time.time", return_value=context[-1]["timestamp"] + 86400):
+            await self.send(group("tomorrow", "later"))
+        self.assertEqual(len(self.forward.await_args.args[0]["group_context"]), 1)
+
+    async def test_disabled_wrong_app_and_bots(self):
+        await self.send(group("/申请", bot=True))
+        self.bot.bot_info.id = "different"
+        await self.send(group("/申请"))
+        self.bot.bot_info.id = "test-app"
+        self.bridge = Bridge(settings(self.path, QQ_GROK_GROUPS="false"))
+        await self.send(group("/申请", at=True))
+        self.assertFalse(self.bridge.store.path.exists())
+        self.assertIn("关闭", await self.command("/群权限"))
+        self.bot.post_group_messages.assert_not_awaited()
+        self.forward.assert_not_awaited()
+
+    async def test_owner_change_and_other_mentions(self):
+        await self.approve(personal=True)
+        await self.send(group("<@!other> other conversation", "other"))
+        self.bridge = Bridge(settings(self.path, GROK_OWNER_OPENIDS="new-owner"))
+        await self.send(group("question", "q"))
+        self.forward.assert_not_awaited()
+
+    async def test_webhook_failure_no_secret_or_duplicate(self):
+        self.forward.side_effect = httpx.ConnectError("private error text")
+        with self.assertLogs("qq_grok.bridge") as logs:
+            await self.send(private("ask"))
+            await self.send(private("ask"))
+        self.forward.assert_awaited_once()
+        self.bot.post_c2c_messages.assert_awaited_once()
+        self.assertNotIn("private", str(logs.output))
+        self.assertNotIn("private", self.bot.post_c2c_messages.await_args.kwargs["content"])
