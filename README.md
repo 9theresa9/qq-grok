@@ -128,6 +128,21 @@ CLI 调用 `POST http://127.0.0.1:18188/reply`。请求为 `application/json`，
 - 单次最多 16000 字符，按 UTF-8 每片最多 1500 字节拆分。两种路由共享同一条原消息的递增 `msg_seq`，从 1 开始。群聊调用 `post_group_messages`，私聊调用 `post_c2c_messages`。
 - 发送前一次性预留序号，失败可能跳号。`qq_send_failed` 的 `sent` 表示已成功的分片数，避免盲目重发。`unknown_event` 表示索引不存在或已过期，`qq_disconnected` 表示 QQ 尚未连接。及时回复，QQ 的被动回复窗口、条数及内容限制仍然适用。
 
+### 主动发送
+
+不依赖之前收到的消息时，使用 `--proactive`。省略 `--target` 会发送给已绑定的主人或群；也可通过 `--target <openid>` 指定目标。白名单配置了多个主人时，私聊必须指定目标。
+
+```bash
+.venv/bin/python reply_qq.py --proactive --chat-type c2c --text '下午好'
+.venv/bin/python reply_qq.py --proactive --chat-type group --text-stdin
+.venv/bin/python reply_qq.py --proactive --chat-type c2c --target '<openid>' --text '你好'
+.venv/bin/python reply_qq.py --proactive --chat-type group --target '<group_openid>' --text '大家好'
+```
+
+`--proactive` 不能与 `--event-id` 或 `--msg-id` 同时使用。HTTP 请求传 `proactive: true`、`chat_type`、`text` 和可选的 `target`。发送到 QQ 时不携带 `msg_id` 或 `msg_seq`，成功返回 `{"ok":true,"proactive":true,"sent":1,"chat_type":"c2c","target":"..."}`。未绑定目标或 QQ 拒绝、限流时，CLI 返回错误 JSON 和非零退出码。
+
+**QQ 官方机器人的主动推送有额度限制**，通常每个私聊用户或每个群每月只有 4 次，具体以 [QQ 开放平台](https://q.qq.com/)当前规则和机器人权限为准。长消息会拆成多片，每片可能分别计入额度；请优先使用被动回复，不要自动重试失败的主动消息。
+
 ## 6. systemd 用户服务
 
 假设仓库位于 `~/projects/qq-grok`。先结束本项目的前台调试实例，再执行：
@@ -144,7 +159,7 @@ journalctl --user -u qq-grok.service -n 50
 
 ## 7. 存储与测试
 
-默认 `data/` 下使用文件锁及原子替换写入状态，包含配对身份、回复路由、群授权和近期消息，未加密。不要提交、分享或公开备份这些文件。群和群成员指纹分别对 `[AppID, 群OpenID]`、`[AppID, 群OpenID, 成员OpenID]` 的 Python `json.dumps` 默认输出做 SHA-256。回复路由仍需原始 OpenID。
+默认 `data/` 下使用文件锁及原子替换写入状态，包含配对身份、回复路由、群授权和近期消息，未加密。不要提交、分享或公开备份这些文件。群和群成员指纹分别对 `[AppID, 群OpenID]`、`[AppID, 群OpenID, 成员OpenID]` 的 Python `json.dumps` 默认输出做 SHA-256。回复路由仍需原始 OpenID。绑定群及待授权申请的群会额外保存原始群 OpenID，供主动发送使用；撤销全部群授权或申请过期后清除对应记录。
 
 事件保留最近 1000 条且不超过 24 小时。群上下文最多 40 条、每条 500 字符、最近 24 小时，非文本消息用占位符。申请、私聊管理和配对指令不进入上下文。未绑定前最多按群隔离暂存 8 个群，绑定时只保留目标群，绑定后忽略其他群的普通消息。过期记录在后续操作中清理，闲置时不会定时擦除。去重另保存最近 1024 条群消息指纹，最长 24 小时。
 

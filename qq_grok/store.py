@@ -20,6 +20,14 @@ MAX_EVENTS = 1000
 TICKET_TTL = 600
 
 
+class TargetUnavailable(Exception):
+    def __init__(self, code: str, message: str, status: int = 404):
+        self.code = code
+        self.message = message
+        self.status = status
+        super().__init__(message)
+
+
 @dataclass(frozen=True)
 class Route:
     chat_type: ChatType
@@ -35,6 +43,7 @@ class Route:
 class Store:
     def __init__(self, directory: Path, app_id: str, owners: frozenset[str] | None = None):
         self.app_id = app_id
+        self.owners = owners
         self.group_scope = fingerprint(app_id, *(sorted(owners) if owners else ["PAIR"]))
         self.directory = directory
         # Switching QQ applications must never carry a paired owner or routes across.
@@ -51,8 +60,11 @@ class Store:
                 state = json.loads(self.path.read_bytes())
             except FileNotFoundError:
                 state = {"owner": None, "ticket": None, "events": {}}
+            if write:
+                self._preserve_group_openids(state)
             yield state
             if write:
+                self._preserve_group_openids(state)
                 self._recent(state)
                 self._save(state)
 
@@ -152,6 +164,86 @@ class Store:
         state.update(scope=self.group_scope, groups=vars(groups))
         return groups
 
+    def _group_openid(self, state: dict, groups: dict, group: str) -> str | None:
+        saved = groups.get("openids", {}).get(group)
+        if saved and fingerprint(self.app_id, saved) == group:
+            return saved
+        # Older versions retained raw group IDs only in recent reply routes.
+        for item in reversed(state["events"].values()):
+            target = item.get("group_openid")
+            if (
+                item.get("chat_type") == "group"
+                and target
+                and fingerprint(self.app_id, target) == group
+            ):
+                return target
+        return None
+
+    def _preserve_group_openids(self, state: dict) -> None:
+        if state.get("scope") != self.group_scope or not state.get("groups"):
+            return
+        groups = state["groups"]
+        needed = {entry[1] for entry in groups.get("pending", {}).values()}
+        if groups.get("bound"):
+            needed.add(groups["bound"])
+        known = {}
+        for group in needed:
+            target = self._group_openid(state, groups, group)
+            if target:
+                known[group] = target
+        groups["openids"] = known
+
+    def migrate_group_openids(self) -> None:
+        """Persist legacy group destinations before temporary reply routes expire."""
+        if not self.path.exists():
+            return
+        with self._state() as state:
+            groups = state.get("groups") or {}
+            before = dict(groups.get("openids", {}))
+            self._preserve_group_openids(state)
+            changed = before != groups.get("openids", {})
+        if changed:
+            with self._state(write=True):
+                pass
+
+    def default_target(self, chat_type: ChatType) -> str:
+        with self._state() as state:
+            if chat_type == "c2c":
+                if self.owners is not None:
+                    if len(self.owners) == 1:
+                        return next(iter(self.owners))
+                    if len(self.owners) > 1:
+                        raise TargetUnavailable(
+                            "ambiguous_owner",
+                            "Multiple owners are configured; specify --target",
+                            409,
+                        )
+                    owner = None
+                else:
+                    owner = state.get("owner")
+                if not owner:
+                    raise TargetUnavailable(
+                        "owner_not_bound", "No owner is bound; pair an owner or specify --target"
+                    )
+                return owner
+
+            groups = state.get("groups", {}) if state.get("scope") == self.group_scope else {}
+            bound = groups.get("bound")
+            if not bound:
+                raise TargetUnavailable(
+                    "group_not_bound",
+                    "No group is bound; bind a group or specify --target",
+                )
+            target = self._group_openid(state, groups, bound)
+            if not target:
+                raise TargetUnavailable(
+                    "group_openid_unavailable",
+                    "The bound group's OpenID is unavailable; "
+                    "send a message in that group or specify --target",
+                    409,
+                )
+            return target
+
     def manage_group(self, route: Route, text: str) -> tuple[str, str] | None:
         """Atomically claim an authenticated C2C command and apply it once."""
         with self._state(write=True) as state:
@@ -183,6 +275,11 @@ class Store:
                 mentions_others=mentions_others,
                 context_only=context_only,
             )
+            group_key = fingerprint(self.app_id, route.target)
+            if groups.bound == group_key or any(
+                entry[1] == group_key for entry in groups.pending.values()
+            ):
+                groups.openids[group_key] = route.target
             if not decision:
                 return None
             event_id = self._record(state, route, user)

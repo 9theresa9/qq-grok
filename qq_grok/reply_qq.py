@@ -1,4 +1,4 @@
-"""Post one reply to the running local QQ bridge."""
+"""Post one reply or proactive message to the running local QQ bridge."""
 
 import argparse
 import json
@@ -10,6 +10,13 @@ from .config import ReplyConfig, environment
 from .reply import Reply
 
 
+class InvalidArguments(ValueError):
+    def __init__(self, code: str, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         raise ValueError("invalid arguments")
@@ -17,6 +24,11 @@ class Parser(argparse.ArgumentParser):
 
 def parse(argv: list[str] | None) -> tuple[ReplyConfig, Reply]:
     parser = Parser(description=__doc__)
+    parser.add_argument(
+        "--proactive",
+        action="store_true",
+        help="Send without a previous message; defaults to the bound owner or group",
+    )
     parser.add_argument("--event-id")
     parser.add_argument("--chat-type", choices=["c2c", "group"])
     parser.add_argument("--target")
@@ -28,6 +40,15 @@ def parse(argv: list[str] | None) -> tuple[ReplyConfig, Reply]:
     parser.add_argument("--port", type=int)
     parser.add_argument("--token")
     args = parser.parse_args(argv)
+    if args.proactive:
+        if args.event_id is not None or args.msg_id is not None:
+            raise InvalidArguments(
+                "proactive_conflict", "--proactive cannot be combined with --event-id or --msg-id"
+            )
+        if args.chat_type is None:
+            raise InvalidArguments(
+                "missing_chat_type", "--proactive requires --chat-type c2c or --chat-type group"
+            )
     env = environment()
     for name in ("host", "port", "token"):
         value = getattr(args, name)
@@ -40,6 +61,7 @@ def parse(argv: list[str] | None) -> tuple[ReplyConfig, Reply]:
         target=args.target,
         msg_id=args.msg_id,
         text=sys.stdin.read(16001) if args.text_stdin else args.text,
+        proactive=args.proactive,
     )
     return config, reply
 
@@ -47,6 +69,9 @@ def parse(argv: list[str] | None) -> tuple[ReplyConfig, Reply]:
 def main(argv: list[str] | None = None) -> int:
     try:
         config, reply = parse(argv)
+    except InvalidArguments as exc:
+        print(json.dumps({"ok": False, "error": exc.code, "message": exc.message}))
+        return 2
     except (ValueError, OSError):
         print(json.dumps({"ok": False, "error": "invalid_arguments_or_config"}))
         return 2
@@ -54,7 +79,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with httpx.Client(timeout=60, trust_env=False) as client:
             response = client.post(
-                config.url, headers=headers, json=reply.model_dump(exclude_none=True)
+                config.url,
+                headers=headers,
+                json=reply.model_dump(
+                    exclude_none=True, exclude=None if reply.proactive else {"proactive"}
+                ),
             )
         result = response.json()
         if not isinstance(result, dict) or type(result.get("ok")) is not bool:

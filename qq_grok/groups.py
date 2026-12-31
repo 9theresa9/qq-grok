@@ -69,6 +69,8 @@ class Groups:
     pending: dict[str, list] = field(default_factory=dict)  # code -> [expires, group, sender]
     history: dict[str, list[ContextMessage]] = field(default_factory=dict)
     seen: dict[str, int] = field(default_factory=dict)
+    # Raw destinations for proactive messages; authorization still uses fingerprints.
+    openids: dict[str, str] = field(default_factory=dict)
 
     def prune(self, now: int) -> None:
         self.pending = {k: v for k, v in self.pending.items() if v[0] > now}

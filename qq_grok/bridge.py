@@ -63,6 +63,7 @@ class Bridge:
         self.settings = settings
         self.backend: BackendAdapter = WebhookBackend(settings) if backend is None else backend
         self.store = Store(settings.data_dir, settings.app_id, settings.owners)
+        self.store.migrate_group_openids()
         self.sender = Sender(self.store)
         self._inbound = asyncio.Lock()
 

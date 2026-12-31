@@ -1,19 +1,24 @@
 import asyncio
+import contextlib
+import io
 import json
 import os
+import re
 import socket
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import uvicorn
 from fastapi import FastAPI
 from support import directory
 
+from qq_grok import reply_qq
 from qq_grok.reply import MAX_BODY, chunks, install_routes
-from qq_grok.store import Route, Store
+from qq_grok.store import Route, Store, TargetUnavailable
 
 
 class ChunkTests(unittest.TestCase):
@@ -174,3 +179,245 @@ class Replies(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((code, payload["error"]), (1, "unknown_event"))
         code, payload = await run("--text", "x")
         self.assertEqual((code, payload["ok"]), (2, False))
+
+
+class ProactiveReplies(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = Replies.asyncSetUp
+    post = Replies.post
+
+    def pair_owner(self, owner="owner"):
+        ticket = self.store.issue_ticket()
+        self.assertTrue(self.store.consume_ticket(owner, ticket))
+
+    def bind_group(self, gid="room"):
+        application = self.store.group_message(
+            Route("group", gid, "apply"), "member", "/申请", addressed=True, mentions_others=False
+        )
+        self.assertIsNotNone(application)
+        code = re.search(r"申请编号 ([0-9a-f]{8})，", application[1].reply)[1]
+        result = self.store.manage_group(Route("c2c", "owner", "approve"), "/授权 " + code)
+        self.assertIn("已授权", result[1])
+        return code
+
+    async def cli(self, *args, stdin=""):
+        loop = asyncio.get_running_loop()
+
+        def forward(request):
+            future = asyncio.run_coroutine_threadsafe(
+                self.client.post(
+                    request.url.path,
+                    content=request.content,
+                    headers=dict(request.headers),
+                ),
+                loop,
+            )
+            response = future.result(10)
+            return httpx.Response(response.status_code, content=response.content)
+
+        client = httpx.Client
+        output = io.StringIO()
+        with (
+            patch("qq_grok.reply_qq.environment", side_effect=lambda: {}),
+            patch(
+                "qq_grok.reply_qq.httpx.Client",
+                side_effect=lambda **kw: client(transport=httpx.MockTransport(forward), **kw),
+            ),
+            patch("sys.stdin", io.StringIO(stdin)),
+            contextlib.redirect_stdout(output),
+        ):
+            code = await asyncio.to_thread(reply_qq.main, [*args, "--token", "local-test"])
+        return code, json.loads(output.getvalue())
+
+    async def test_c2c_explicit_and_default_owner(self):
+        code, result = await self.cli(
+            "--proactive", "--chat-type", "c2c", "--target", "explicit", "--text", "hello"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            result,
+            {"ok": True, "proactive": True, "sent": 1, "chat_type": "c2c", "target": "explicit"},
+        )
+        self.bot.post_c2c_messages.assert_awaited_once_with(
+            openid="explicit", msg_type=0, content="hello"
+        )
+        self.pair_owner()
+        before = self.store.path.read_bytes()
+        code, result = await self.cli(
+            "--proactive", "--chat-type", "c2c", "--text-stdin", stdin="多行\n消息"
+        )
+        self.assertEqual(
+            (code, result),
+            (
+                0,
+                {"ok": True, "proactive": True, "sent": 1, "chat_type": "c2c", "target": "owner"},
+            ),
+        )
+        self.bot.post_c2c_messages.assert_awaited_with(
+            openid="owner", msg_type=0, content="多行\n消息"
+        )
+        for call in self.bot.post_c2c_messages.await_args_list:
+            self.assertNotIn("msg_id", call.kwargs)
+            self.assertNotIn("msg_seq", call.kwargs)
+        self.bot.post_group_messages.assert_not_called()
+        self.assertEqual(self.store.path.read_bytes(), before)
+
+    async def test_group_default_binding_survives_event_expiry(self):
+        self.bind_group()
+        self.store.group_message(
+            Route("group", "other-room", "other"), "other", "/申请", addressed=True, mentions_others=False
+        )
+        with self.store._state(write=True) as state:
+            state["events"].clear()
+        self.assertEqual(Store(self.path, "test").default_target("group"), "room")
+        code, result = await self.cli(
+            "--proactive", "--chat-type", "group", "--text-stdin", stdin="群" * 501
+        )
+        self.assertEqual(
+            (code, result),
+            (0, {"ok": True, "proactive": True, "sent": 2, "chat_type": "group", "target": "room"}),
+        )
+        self.assertEqual(
+            [call.kwargs for call in self.bot.post_group_messages.await_args_list],
+            [
+                {"group_openid": "room", "msg_type": 0, "content": "群" * 500},
+                {"group_openid": "room", "msg_type": 0, "content": "群"},
+            ],
+        )
+        code, result = await self.cli(
+            "--proactive", "--chat-type", "group", "--target", "another", "--text", "explicit"
+        )
+        self.assertEqual((code, result["target"]), (0, "another"))
+        self.bot.post_group_messages.assert_awaited_with(
+            group_openid="another", msg_type=0, content="explicit"
+        )
+
+    async def test_conflicting_arguments_are_rejected(self):
+        self.pair_owner()
+        for flag, field in (("--event-id", "event_id"), ("--msg-id", "msg_id")):
+            code, result = await self.cli(
+                "--proactive", "--chat-type", "c2c", flag, "previous", "--text", "hello"
+            )
+            self.assertEqual(code, 2)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error"], "proactive_conflict")
+            self.assertIn("--proactive", result["message"])
+            response = await self.post(
+                proactive=True, chat_type="c2c", text="hello", **{field: "previous"}
+            )
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.json()["error"], "proactive_conflict")
+        code, result = await self.cli("--proactive", "--text", "hello")
+        self.assertEqual((code, result["error"]), (2, "missing_chat_type"))
+        response = await self.post(proactive=True, target="owner", text="hello")
+        self.assertEqual(response.status_code, 422)
+        response = await self.post(
+            proactive=True, chat_type="c2c", text="hello", msg_seq=1
+        )
+        self.assertEqual(response.status_code, 422)
+        self.bot.post_c2c_messages.assert_not_called()
+        self.bot.post_group_messages.assert_not_called()
+
+    async def test_unbound_and_revoked_targets(self):
+        for chat_type, expected in (("c2c", "owner_not_bound"), ("group", "group_not_bound")):
+            code, result = await self.cli(
+                "--proactive", "--chat-type", chat_type, "--text", "hello"
+            )
+            self.assertEqual((code, result["ok"], result["error"]), (1, False, expected))
+        approval = self.bind_group()
+        self.store.manage_group(Route("c2c", "owner", "revoke"), "/撤销 " + approval)
+        response = await self.post(proactive=True, chat_type="group", text="hello")
+        self.assertEqual((response.status_code, response.json()["error"]), (404, "group_not_bound"))
+        self.assertEqual(json.loads(self.store.path.read_text())["groups"]["openids"], {})
+        self.assert_no_sends()
+
+    def assert_no_sends(self):
+        self.bot.post_c2c_messages.assert_not_called()
+        self.bot.post_group_messages.assert_not_called()
+
+    async def test_configured_owners_and_scope(self):
+        self.pair_owner()
+        self.bind_group()
+        single = Store(self.path, "test", frozenset({"configured"}))
+        self.assertEqual(single.default_target("c2c"), "configured")
+        multiple = Store(self.path, "test", frozenset({"one", "two"}))
+        for store, chat_type, expected in (
+            (single, "group", "group_not_bound"),
+            (multiple, "c2c", "ambiguous_owner"),
+        ):
+            with self.assertRaises(TargetUnavailable) as caught:
+                store.default_target(chat_type)
+            self.assertEqual(caught.exception.code, expected)
+
+    async def test_legacy_group_migration(self):
+        self.bind_group()
+        # Simulate an on-disk legacy state.
+        state = json.loads(self.store.path.read_text())
+        state["groups"].pop("openids", None)
+        self.store.path.write_text(json.dumps(state))
+        self.assertEqual(self.store.default_target("group"), "room")
+        self.store.migrate_group_openids()
+        with self.store._state(write=True) as state:
+            state["events"].clear()
+        self.assertEqual(Store(self.path, "test").default_target("group"), "room")
+
+        with self.store._state(write=True) as state:
+            state["groups"]["openids"].clear()
+        response = await self.post(proactive=True, chat_type="group", text="hello")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"], "group_openid_unavailable")
+        self.assert_no_sends()
+        self.store.group_message(
+            Route("group", "room", "context"),
+            "member",
+            "context",
+            addressed=False,
+            mentions_others=False,
+            context_only=True,
+        )
+        self.assertEqual(self.store.default_target("group"), "room")
+
+    async def test_qq_rejection_and_rate_limit(self):
+        from nonebot.adapters.qq.exception import ActionFailed, RateLimitException
+
+        self.pair_owner()
+
+        def failure(cls, status, code):
+            return cls(
+                SimpleNamespace(
+                    status_code=status,
+                    content=json.dumps({"code": code, "message": "private details"}).encode(),
+                )
+            )
+
+        self.bot.post_c2c_messages.side_effect = [
+            None,
+            failure(RateLimitException, 429, 40034100),
+            failure(ActionFailed, 400, 40034105),
+            TimeoutError(),
+        ]
+        code, result = await self.cli(
+            "--proactive", "--chat-type", "c2c", "--text", "x" * 3001
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            result,
+            {
+                "ok": False,
+                "error": "qq_rate_limited",
+                "sent": 1,
+                "proactive": True,
+                "qq_code": 40034100,
+                "status": 429,
+            },
+        )
+        self.assertEqual(self.bot.post_c2c_messages.await_count, 2)
+        response = await self.post(proactive=True, chat_type="c2c", text="hello")
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json()["error"], "qq_send_failed")
+        self.assertEqual(response.json()["qq_code"], 40034105)
+        self.assertNotIn("private details", response.text)
+        response = await self.post(proactive=True, chat_type="c2c", text="hello")
+        self.assertEqual((response.status_code, response.json()["error"]), (504, "qq_send_timeout"))
+        self.bot = None
+        response = await self.post(proactive=True, chat_type="c2c", text="hello")
+        self.assertEqual((response.status_code, response.json()["error"]), (503, "qq_disconnected"))
