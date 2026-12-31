@@ -168,6 +168,7 @@ class Store:
         *,
         addressed: bool,
         mentions_others: bool,
+        context_only: bool = False,
     ) -> tuple[str, GroupDecision] | None:
         with self._state(write=True) as state:
             now = int(time.time())
@@ -180,6 +181,7 @@ class Store:
                 now,
                 addressed=addressed,
                 mentions_others=mentions_others,
+                context_only=context_only,
             )
             if not decision:
                 return None

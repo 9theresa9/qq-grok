@@ -78,6 +78,8 @@ class Bridge:
                 text,
                 addressed=message.addressed,
                 mentions_others=message.mentions_others,
+                # Full-message mode delivers explicit mentions inside GROUP_MESSAGE_CREATE.
+                context_only=cfg.group_require_at and not message.addressed,
             )
             if result is None:
                 return None
@@ -108,7 +110,7 @@ class Bridge:
             if not event_id:
                 return None
             if text.startswith(MANAGEMENT) or text == "/申请":
-                return event_id, "请在群内发送 /申请。" if cfg.groups else "群功能已关闭。"
+                return event_id, "请在群内 @机器人 发送 /申请。" if cfg.groups else "群功能已关闭。"
             if text == "/帮助":
                 return event_id, "直接发送文字提问。/状态 查看连接状态。" + (
                     "/群权限 管理群成员。" if cfg.groups else ""

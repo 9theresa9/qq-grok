@@ -115,14 +115,14 @@ class Groups:
             return (
                 "已授权编号：\n"
                 + (members or "无")
-                + "\n在群内发 /申请，核对群和发言人后私聊 /授权 编号。"
+                + "\n在群内 @机器人 发 /申请，核对群和发言人后私聊 /授权 编号。"
                 "\n/群本人 自己的编号 · /群备注 编号 昵称 · /撤销 编号"
                 "\n成员仅可协作，模型问答仅限本人，群内回复全群可见。"
             )
         if command == "/授权":
             entry = self.pending.get(code)
             if not entry or len(args) != 1:
-                return "申请不存在或已过期，请在群内重新 /申请。"
+                return "申请不存在或已过期，请在群内 @机器人 重新 /申请。"
             _, group, sender = entry
             if self.bound and self.bound != group:
                 return "已绑定另一个群。更换群前请先撤销原群全部授权。"
@@ -169,6 +169,7 @@ class Groups:
         *,
         addressed: bool,
         mentions_others: bool,
+        context_only: bool = False,
     ) -> GroupDecision | None:
         # Use the QQ message ID, never the transport event ID or event type.
         key = fingerprint(group, sender, msg_id)
@@ -185,6 +186,8 @@ class Groups:
         if text.startswith(("/配对", "/绑定", *MANAGEMENT)):
             return None  # Never echo or buffer accidentally pasted credentials.
         if application:
+            if context_only:
+                return None
             return GroupDecision(role, label, [], self.apply(group, sender, now))
         history = self.history.pop(group, [])
         self.history[group] = history
@@ -199,6 +202,8 @@ class Groups:
             )
         )
         del history[:-MAX_CONTEXT]
+        if context_only:
+            return None
         if role == "unauthorized" or mentions_others or not text:
             return None
         if text == "/帮助":

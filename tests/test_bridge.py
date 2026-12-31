@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from nonebot.adapters.qq import GroupMessageCreateEvent
 from support import directory, group, private, settings
 
 from qq_grok.backend import Payload
@@ -15,9 +16,10 @@ from qq_grok.groups import MAX_CONTEXT, MAX_PENDING
 
 
 class BridgeTest(unittest.IsolatedAsyncioTestCase):
+    # Existing cases exercise the legacy mode; new cases cover the default below.
     def setUp(self):
         self.path = directory(self)
-        self.bridge = Bridge(settings(self.path))
+        self.bridge = Bridge(settings(self.path, QQ_GROK_GROUP_REQUIRE_AT="false"))
         self.bot = SimpleNamespace(
             bot_info=SimpleNamespace(id="test-app"),
             post_c2c_messages=AsyncMock(),
@@ -36,6 +38,7 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
 
     async def apply(self, user="member", gid="room", at=False):
         self.count += 1
+        at = at or self.bridge.settings.group_require_at
         await self.send(group("/申请", str(self.count), user, gid, at=at))
         call = self.bot.post_group_messages.await_args.kwargs
         self.assertEqual(call["group_openid"], gid)
@@ -103,7 +106,7 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((route.target, route.msg_id, seq), ("private-owner", "m", 1))
 
     async def test_pair_only_in_c2c_and_never_forward_ticket(self):
-        self.bridge = Bridge(settings(self.path, GROK_OWNER_OPENIDS="PAIR"))
+        self.bridge = Bridge(settings(self.path, GROK_OWNER_OPENIDS="PAIR", QQ_GROK_GROUP_REQUIRE_AT="false"))
         ticket = self.bridge.store.issue_ticket()
         await self.send(group("/配对 " + ticket))
         await self.send(private("/配对 wrong"))
@@ -153,7 +156,7 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         await self.send(group("/群权限", "forbidden2", "a", at=True))
         await self.send(group("foreign", "g", "a", "other"))
         self.forward.assert_not_awaited()
-        self.bridge = Bridge(settings(self.path))
+        self.bridge = Bridge(settings(self.path, QQ_GROK_GROUP_REQUIRE_AT="false"))
         await self.send(group("现在呢", "ask", "a"))
         payload = self.forward.await_args.args[0]
         digest = hashlib.sha256(json.dumps(["test-app", "room", "a"]).encode()).hexdigest()
@@ -201,7 +204,7 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         for at in (False, True):
             await self.send(group("context", "c", "unlisted", at=at))
         await asyncio.gather(self.send(group("ask", "q", at=True)), self.send(group("ask", "q")))
-        self.bridge = Bridge(settings(self.path))
+        self.bridge = Bridge(settings(self.path, QQ_GROK_GROUP_REQUIRE_AT="false"))
         await self.send(group("ask", "q"))
         self.forward.assert_awaited_once()
         payload = self.forward.await_args.args[0]
@@ -248,7 +251,7 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
     async def test_owner_change_and_other_mentions(self):
         await self.approve(personal=True)
         await self.send(group("<@!other> other conversation", "other"))
-        self.bridge = Bridge(settings(self.path, GROK_OWNER_OPENIDS="new-owner"))
+        self.bridge = Bridge(settings(self.path, GROK_OWNER_OPENIDS="new-owner", QQ_GROK_GROUP_REQUIRE_AT="false"))
         await self.send(group("question", "q"))
         self.forward.assert_not_awaited()
 
@@ -261,3 +264,77 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.bot.post_c2c_messages.assert_awaited_once()
         self.assertNotIn("private", str(logs.output))
         self.assertNotIn("private", self.bot.post_c2c_messages.await_args.kwargs["content"])
+
+    @staticmethod
+    def mentioned(text, mid, user="member", *, scope="single", is_you=True):
+        data = group(text, mid, user).model_dump(
+            include={"id", "content", "timestamp", "author", "group_id", "group_openid"}
+        )
+        mention = dict(scope=scope, is_you=is_you, username="bot")
+        if scope == "single":
+            mention.update(id="bot-id", member_openid="bot-id", bot=True)
+        return GroupMessageCreateEvent(**data, mentions=[mention])
+
+    async def test_require_at_buffers_plain_messages_and_forwards_mentions(self):
+        self.assertTrue(settings(self.path).group_require_at)
+        self.bridge = Bridge(settings(self.path))
+        await self.send(group("/申请", "plain-apply"))
+        await self.send(self.mentioned("/申请", "other-apply", is_you=False))
+        await self.send(self.mentioned("/申请", "all-apply", scope="all"))
+        self.bot.post_group_messages.assert_not_awaited()
+        state = json.loads(self.bridge.store.path.read_text())
+        self.assertEqual(state["groups"]["pending"], {})
+
+        await self.approve(personal=True)
+        await self.approve("friend")
+        self.bot.post_group_messages.reset_mock()
+        await self.send(group("owner context", "owner-context"))
+        await self.send(group("/状态", "owner-command"))
+        await self.send(group("/任务列表", "friend-command", "friend"))
+        await self.send(group("outsider context", "outsider", "outsider"))
+        await self.send(self.mentioned("talking to someone else", "other", is_you=False))
+        await self.send(self.mentioned("everyone", "all", scope="all"))
+        self.forward.assert_not_awaited()
+        self.bot.post_group_messages.assert_not_awaited()
+
+        await self.send(group("question", "question", at=True))
+        self.forward.assert_awaited_once()
+        payload = self.forward.await_args.args[0]
+        self.assertEqual(payload["message_kind"], "at")
+        self.assertEqual(payload["sender_role"], "owner")
+        self.assertEqual(
+            [m["text"] for m in payload["group_context"]],
+            [
+                "/申请",
+                "/申请",
+                "owner context",
+                "/状态",
+                "/任务列表",
+                "outsider context",
+                "talking to someone else",
+                "everyone",
+                "question",
+            ],
+        )
+        await self.send(self.mentioned("full-mode mention", "full-mention"))
+        self.assertEqual(self.forward.await_count, 2)
+        self.assertEqual(self.forward.await_args.args[0]["message_kind"], "full")
+        await self.send(group("/状态", "status", at=True))
+        self.bot.post_group_messages.assert_awaited_once()
+
+    async def test_require_at_false_allows_only_linked_owner_plain_messages(self):
+        await self.approve(personal=True)
+        await self.approve("friend")
+        self.bridge = Bridge(settings(self.path, QQ_GROK_GROUP_REQUIRE_AT="false"))
+        self.assertFalse(self.bridge.settings.group_require_at)
+        await self.send(group("context", "context", "outsider"))
+        await self.send(group("friend chat", "friend", "friend"))
+        self.forward.assert_not_awaited()
+        await self.send(group("owner question", "owner"))
+        self.forward.assert_awaited_once()
+        payload = self.forward.await_args.args[0]
+        self.assertEqual(payload["sender_role"], "owner")
+        self.assertEqual(
+            [m["text"] for m in payload["group_context"]],
+            ["context", "friend chat", "owner question"],
+        )

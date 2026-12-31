@@ -40,6 +40,7 @@ class ConfigTests(unittest.TestCase):
             ("GROK_WEBHOOK_AUTH_MODE", "unknown"),
             ("GROK_WEBHOOK_SIGNATURE_HEADER", "Host"),
             ("QQ_GROK_GROUPS", "maybe"),
+            ("QQ_GROK_GROUP_REQUIRE_AT", "maybe"),
             ("QQ_GROK_REPLY_PORT", "70000"),
             ("QQ_GROK_REPLY_TOKEN", "invalid token"),
         ]:

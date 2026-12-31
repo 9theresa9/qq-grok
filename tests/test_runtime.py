@@ -40,4 +40,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(api.await_args.args[1], "post_group_messages")
             self.assertIn("申请编号", api.await_args.kwargs["content"])
             await qq.handle_event(group("/申请", mid="full", user="other"))
+            api.assert_awaited_once()
+            await qq.handle_event(group("/申请", mid="full-at", user="other", at=True))
             self.assertEqual(api.await_count, 2)

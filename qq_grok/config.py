@@ -90,6 +90,7 @@ class Settings:
     data_dir: Path
     bot_name: str
     groups: bool = True
+    group_require_at: bool = True
 
     @classmethod
     def load(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -151,5 +152,6 @@ class Settings:
             reply=ReplyConfig.from_env(env),
             data_dir=data_dir(env),
             groups=boolean(env, "QQ_GROK_GROUPS", True),
+            group_require_at=boolean(env, "QQ_GROK_GROUP_REQUIRE_AT", True),
             bot_name=env.get("QQ_GROK_BOT_NAME", "").strip() or "Theresa",
         )
