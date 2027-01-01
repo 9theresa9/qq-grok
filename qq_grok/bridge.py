@@ -45,8 +45,13 @@ def incoming(event: C2CMessageCreateEvent | GroupMessageCreateEvent) -> Incoming
     addressed = (
         at or event.is_tome() or any(m.scope == "single" and m.is_you for m in event.mentions or [])
     )
-    mentions = bool(event.mentions) or any(
-        "mention_" in segment.type for segment in event.get_message()
+    # An @bot event can also address someone else. QQ may encode either
+    # mention in metadata or leave it in the message segments.
+    mentions_others = any(
+        m.scope != "single" or not m.is_you for m in event.mentions or []
+    ) or any(
+        "mention_" in segment.type and not segment.data.get("is_bot")
+        for segment in event.get_message()
     )
     return Incoming(
         Route("group", event.group_openid, event.id),
@@ -54,7 +59,7 @@ def incoming(event: C2CMessageCreateEvent | GroupMessageCreateEvent) -> Incoming
         text,
         "at" if at else "full",
         addressed,
-        mentions and not addressed,
+        mentions_others,
     )
 
 

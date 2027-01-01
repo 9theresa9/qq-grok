@@ -9,14 +9,15 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import httpx
 import uvicorn
 from fastapi import FastAPI
-from support import directory
+from support import directory, group, private, settings
 
 from qq_grok import reply_qq
+from qq_grok.bridge import Bridge
 from qq_grok.reply import MAX_BODY, chunks, install_routes
 from qq_grok.store import Route, Store, TargetUnavailable
 
@@ -136,7 +137,7 @@ class Replies(unittest.IsolatedAsyncioTestCase):
             while not server.started:
                 await asyncio.sleep(0.01)
 
-        envfile = self.path / "reply.env"
+        envfile = self.path / "reply.conf"
         envfile.write_text(
             f"QQ_GROK_REPLY_PORT={sock.getsockname()[1]}\nQQ_GROK_REPLY_TOKEN=local-test\n"
         )
@@ -255,9 +256,9 @@ class ProactiveReplies(unittest.IsolatedAsyncioTestCase):
         self.bot.post_c2c_messages.assert_awaited_with(
             openid="owner", msg_type=0, content="多行\n消息"
         )
-        for call in self.bot.post_c2c_messages.await_args_list:
-            self.assertNotIn("msg_id", call.kwargs)
-            self.assertNotIn("msg_seq", call.kwargs)
+        for message in self.bot.post_c2c_messages.await_args_list:
+            self.assertNotIn("msg_id", message.kwargs)
+            self.assertNotIn("msg_seq", message.kwargs)
         self.bot.post_group_messages.assert_not_called()
         self.assertEqual(self.store.path.read_bytes(), before)
 
@@ -306,10 +307,12 @@ class ProactiveReplies(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(response.status_code, 422)
             self.assertEqual(response.json()["error"], "proactive_conflict")
+            self.assertEqual(response.json()["sent"], 0)
         code, result = await self.cli("--proactive", "--text", "hello")
         self.assertEqual((code, result["error"]), (2, "missing_chat_type"))
         response = await self.post(proactive=True, target="owner", text="hello")
         self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json(), {"ok": False, "error": "invalid_reply", "sent": 0})
         response = await self.post(
             proactive=True, chat_type="c2c", text="hello", msg_seq=1
         )
@@ -317,16 +320,54 @@ class ProactiveReplies(unittest.IsolatedAsyncioTestCase):
         self.bot.post_c2c_messages.assert_not_called()
         self.bot.post_group_messages.assert_not_called()
 
+    async def test_proactive_requires_token_and_rejects_origin(self):
+        request = {"proactive": True, "chat_type": "group", "target": "room", "text": "hello"}
+        del self.client.headers["Authorization"]
+        for headers, status, error in (
+            ({}, 401, "unauthorized"),
+            ({"Authorization": "Bearer wrong"}, 401, "unauthorized"),
+            ({"Authorization": "Bearer local-test", "Origin": "null"}, 403, "browser_request"),
+        ):
+            with self.subTest(error=error):
+                response = await self.client.post("/reply", headers=headers, json=request)
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(response.json(), {"ok": False, "error": error, "sent": 0})
+        self.assert_no_sends()
+
+    async def test_disabled_groups_ignore_inbound_but_keep_proactive_binding(self):
+        self.pair_owner()
+        code = self.bind_group()
+        cfg = settings(
+            self.path, QQ_APP_ID="test", GROK_OWNER_OPENIDS="PAIR", QQ_GROK_GROUPS="false"
+        )
+        backend = AsyncMock()
+        bridge = Bridge(cfg, backend=backend)
+        self.bot.bot_info = SimpleNamespace(id=cfg.app_id)
+        before = self.store.path.read_bytes()
+        await bridge.handle(self.bot, group("/任务列表", "ignored", at=True))
+        self.assertEqual(self.store.path.read_bytes(), before)
+        backend.forward.assert_not_awaited()
+        self.assert_no_sends()
+        await bridge.handle(self.bot, private("/撤销 " + code, "revoke", "owner"))
+        self.assertIn("关闭", self.bot.post_c2c_messages.await_args.kwargs["content"])
+        result = await bridge.sender.send_proactive(lambda: self.bot, "group", None, "notice")
+        self.assertEqual(result["sent"], 1)
+        self.bot.post_group_messages.assert_awaited_once_with(
+            group_openid="room", msg_type=0, content="notice"
+        )
+
     async def test_unbound_and_revoked_targets(self):
         for chat_type, expected in (("c2c", "owner_not_bound"), ("group", "group_not_bound")):
             code, result = await self.cli(
                 "--proactive", "--chat-type", chat_type, "--text", "hello"
             )
             self.assertEqual((code, result["ok"], result["error"]), (1, False, expected))
+            self.assertEqual((result["status"], result["sent"]), (404, 0))
         approval = self.bind_group()
         self.store.manage_group(Route("c2c", "owner", "revoke"), "/撤销 " + approval)
         response = await self.post(proactive=True, chat_type="group", text="hello")
         self.assertEqual((response.status_code, response.json()["error"]), (404, "group_not_bound"))
+        self.assertEqual(response.json()["sent"], 0)
         self.assertEqual(json.loads(self.store.path.read_text())["groups"]["openids"], {})
         self.assert_no_sends()
 
@@ -348,6 +389,19 @@ class ProactiveReplies(unittest.IsolatedAsyncioTestCase):
                 store.default_target(chat_type)
             self.assertEqual(caught.exception.code, expected)
 
+    async def test_multiple_owners_require_explicit_cli_target(self):
+        with patch.object(self.store, "owners", frozenset({"one", "two"})):
+            args = ("--proactive", "--chat-type", "c2c", "--text", "hello")
+            code, result = await self.cli(*args)
+            self.assertEqual((code, result["status"], result["error"]), (1, 409, "ambiguous_owner"))
+            self.assertEqual(result["sent"], 0)
+            self.assert_no_sends()
+            code, result = await self.cli(*args, "--target", "two")
+            self.assertEqual((code, result["sent"]), (0, 1))
+            self.bot.post_c2c_messages.assert_awaited_once_with(
+                openid="two", msg_type=0, content="hello"
+            )
+
     async def test_legacy_group_migration(self):
         self.bind_group()
         # Simulate an on-disk legacy state.
@@ -365,6 +419,7 @@ class ProactiveReplies(unittest.IsolatedAsyncioTestCase):
         response = await self.post(proactive=True, chat_type="group", text="hello")
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.json()["error"], "group_openid_unavailable")
+        self.assertEqual(response.json()["sent"], 0)
         self.assert_no_sends()
         self.store.group_message(
             Route("group", "room", "context"),
@@ -415,9 +470,36 @@ class ProactiveReplies(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.json()["error"], "qq_send_failed")
         self.assertEqual(response.json()["qq_code"], 40034105)
+        self.assertEqual(response.json()["sent"], 0)
         self.assertNotIn("private details", response.text)
         response = await self.post(proactive=True, chat_type="c2c", text="hello")
         self.assertEqual((response.status_code, response.json()["error"]), (504, "qq_send_timeout"))
+        self.assertEqual(response.json()["sent"], 0)
         self.bot = None
         response = await self.post(proactive=True, chat_type="c2c", text="hello")
         self.assertEqual((response.status_code, response.json()["error"]), (503, "qq_disconnected"))
+        self.assertEqual(response.json()["sent"], 0)
+
+    async def test_group_timeout_stops_chunks_and_releases_sender(self):
+        pending = asyncio.get_running_loop().create_future()
+
+        async def send(**kwargs):
+            if kwargs["content"].startswith("b"):
+                await pending
+
+        post = self.bot.post_group_messages
+        post.side_effect = send
+        request = {"proactive": True, "chat_type": "group", "target": "room"}
+        with patch(
+            "qq_grok.reply.asyncio.timeout", side_effect=[asyncio.timeout(15), asyncio.timeout(0)]
+        ) as deadline:
+            response = await asyncio.wait_for(self.post(**request, text="a" * 1500 + "b" * 1501), 2)
+        self.assertTrue(pending.cancelled())
+        self.assertEqual(deadline.call_args_list, [call(15), call(15)])
+        self.assertEqual(response.status_code, 504)
+        self.assertEqual(
+            response.json(), {"ok": False, "error": "qq_send_timeout", "sent": 1, "proactive": True}
+        )
+        self.assertEqual(post.await_count, 2)
+        self.assertTrue((await asyncio.wait_for(self.post(**request, text="next"), 2)).is_success)
+        post.assert_awaited_with(group_openid="room", msg_type=0, content="next")
