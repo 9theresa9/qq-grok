@@ -16,7 +16,7 @@ from qq_grok.webhook import WebhookBackend, signed_headers
 
 class ConfigTests(unittest.TestCase):
     def test_external_env_process_priority_and_no_interpolation(self):
-        path = directory(self) / "test.env"
+        path = directory(self) / "test.conf"
         path.write_text(
             "QQ_APP_ID=test\nQQ_APP_SECRET=synthetic\nGROK_WEBHOOK_URL=https://example.invalid\n"
             "GROK_WEBHOOK_SECRET=${LITERAL}\nGROK_OWNER_OPENIDS=a,b\nQQ_GROK_GROUPS=false\n"
@@ -82,10 +82,12 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
 
                 client = httpx.AsyncClient(transport=httpx.MockTransport(capture))
                 with (
-                    patch("qq_grok.webhook.httpx.AsyncClient", return_value=client),
+                    patch("qq_grok.webhook.httpx.AsyncClient", return_value=client) as factory,
                     patch("qq_grok.webhook.time.time", return_value=stamp),
                 ):
                     await WebhookBackend(cfg).forward(json.loads(body))
+                factory.assert_called_once_with(timeout=15, trust_env=False)
+                self.assertTrue(client.is_closed)
                 (request,) = requests
                 self.assertEqual(request.method, "POST")
                 self.assertEqual(str(request.url), cfg.webhook_url)
@@ -110,6 +112,7 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
                 self.assertRaises(httpx.HTTPStatusError),
             ):
                 await WebhookBackend(cfg).forward({})
+            self.assertTrue(client.is_closed)
 
 
 class StoreTests(unittest.TestCase):

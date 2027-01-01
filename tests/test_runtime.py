@@ -18,7 +18,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         old_mask = os.umask(0o077)
         self.addCleanup(os.umask, old_mask)
         backend = create_autospec(BackendAdapter, instance=True)
-        bot.setup(cfg, backend=backend)
+        # NoneBot loads Env separately before applying the driver's _env_file.
+        with patch("nonebot.Env", return_value=nonebot.Env(_env_file=None)):
+            bot.setup(cfg, backend=backend)
         app = nonebot.get_app()
         self.assertEqual({r.path for r in app.routes}, {"/reply", "/health"})
         adapter = nonebot.get_adapter(Adapter)
